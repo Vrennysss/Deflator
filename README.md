@@ -5,6 +5,7 @@
 ![Platform](https://img.shields.io/badge/Windows-Desktop-1d242b?style=flat-square)
 ![Engine](https://img.shields.io/badge/GeoTIFF-GDAL%20%2F%20rasterio-2d6a4f?style=flat-square)
 ![Compression](https://img.shields.io/badge/compression-DEFLATE%20Lossless-5c6773?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-4c7a5b?style=flat-square)
 
 **Deflator** — десктопная Windows-утилита на Python (`tkinter`, `rasterio`/GDAL, `numpy`) для пакетного сжатия GeoTIFF методом **DEFLATE** без потерь с обязательной проверкой копии и атомарной подменой оригинала (или выгрузкой в отдельную папку).
 
@@ -143,6 +144,7 @@ Deflator/
 ├── docs/
 │   └── screenshots/      # Актуальные скриншоты интерфейса (светлая и тёмная темы)
 ├── .gitignore            # Исключения (тестовые GeoTIFF, dist/, build/, логи, конфиг)
+├── LICENSE               # Лицензия MIT
 └── README.md             # Документация проекта
 ```
 
@@ -153,3 +155,9 @@ Deflator/
 - **Блокировка файлов**: GeoTIFF, открытый в QGIS, ArcGIS или другой ГИС, не может быть перезаписан — программа пропустит его в основном прогоне и один раз повторит попытку через 60 секунд.
 - **Кодировка CP1251 в метаданных**: файлы с кириллицей в старой кодировке (не UTF-8) в CRS или TIFF-тегах открываются через `_SafeReader`; при проверке сверяются числовые GeoKeys (`34735`/`34736`) и сырые TIFF-теги (`270`, `305`, `306`, `315`, `33432`, `42112`).
 - **Локальные файлы**: рядом с `deflator.py` / `Deflator.exe` при работе создаются `deflator_config.json` (настройки и очередь файлов) и `deflator_journal.log` (журнал операций).
+
+---
+
+## Лицензия
+
+Распространяется под лицензией [MIT](LICENSE).
