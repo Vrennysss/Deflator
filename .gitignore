@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/
+*.tif
+*.tiff
+*.ovr
+*.rrd
+*.msk
+*.bak
+*.bak[0-9]*
+*.deflator.tmp
+*.log
+deflator_config.json
+.idea/
+.vscode/
