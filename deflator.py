@@ -27,7 +27,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import traceback
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as cf_wait
 from dataclasses import dataclass
 from tkinter import filedialog, messagebox, ttk
 
@@ -111,6 +111,7 @@ class Item:
     path: str
     rel: str                         # относительный путь для режима «в другую папку»
     size: int = 0
+    mtime_ns: int = 0
     comp: str = "?"
     ovr: str = "?"
     skip_reason: str | None = None
@@ -283,35 +284,377 @@ def _try_utf8(fn, default):
         return default
 
 
-def scan_file(item: Item, opts: Opts) -> None:
-    """Заполняет item.comp / item.ovr / item.skip_reason."""
+_SCAN_BUF = 128 << 10   # 128 КБ: один запрос по SMB/HDD обычно покрывает IFD0 и соседние уровни пирамид
+_SIDECAR_EXTS = (".ovr", ".rrd", ".msk")
+_TIFF_COMP_NAMES = {
+    1: "NONE", 2: "CCITTRLE", 3: "CCITTFAX3", 4: "CCITTFAX4",
+    5: "LZW", 6: "OJPEG", 7: "JPEG", 8: "DEFLATE",
+    32773: "PACKBITS", 32946: "DEFLATE", 34661: "JBIG", 34712: "JP2000",
+    34887: "LERC", 34925: "LZMA", 50000: "ZSTD", 50001: "WEBP", 50002: "JXL",
+}
+
+
+def _is_network_path(path: str) -> bool:
+    """True для UNC-путей (\\\\server\\share) и сетевых дисков Windows (DRIVE_REMOTE)."""
+    if not path:
+        return False
+    if path.startswith("\\\\") or path.startswith("//"):
+        return True
+    drive = os.path.splitdrive(path)[0]
+    if not drive:
+        return False
     try:
-        item.size = os.path.getsize(item.path)
-        with rasterio.Env():
-            with _open(item.path) as src:
-                if src.driver != "GTiff":
-                    item.skip_reason = f"не GTiff ({src.driver})"
-                    return
-                ims = _try_utf8(lambda: src.tags(ns="IMAGE_STRUCTURE"), {})
-                item.comp = (ims.get("COMPRESSION") or "NONE").upper()
-                ovs = src.overviews(1) if src.count else []
-                ext = [f for f in src.files if f.lower().endswith((".ovr", ".rrd"))]
-                if ext:
-                    item.ovr = f"внешние ({len(ovs)})"
-                elif ovs:
-                    item.ovr = f"внутр. ({len(ovs)})"
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _scan_workers_for(paths: list[str]) -> int:
+    """Подбор потоков сканирования: на SMB/NAS+HDD 4 потока скрывают RTT без лишнего дёрганья головок."""
+    cpu = os.cpu_count() or 2
+    if any(_is_network_path(p) for p in paths[:8]):
+        return min(4, max(2, cpu))
+    return min(8, max(2, cpu))
+
+
+def _scan_dir_info(dir_path: str) -> tuple[set[str], dict[str, tuple[int, int]]]:
+    """Один вызов os.scandir: возвращает (имена sidecar .ovr/.rrd/.msk в нижнем регистре, {имя_lc: (size, mtime_ns)})."""
+    siblings: set[str] = set()
+    stats: dict[str, tuple[int, int]] = {}
+    try:
+        with os.scandir(dir_path) as it:
+            for e in it:
+                name_lc = e.name.lower()
+                if name_lc.endswith(_SIDECAR_EXTS):
+                    siblings.add(name_lc)
+                elif name_lc.endswith((".tif", ".tiff")):
+                    try:
+                        if e.is_file(follow_symlinks=False):
+                            st = e.stat(follow_symlinks=False)
+                            stats[name_lc] = (st.st_size, st.st_mtime_ns)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return siblings, stats
+
+
+class _BufReader:
+    """Минимальный буферизованный читатель поверх файлового дескриптора для быстрого разбора IFD."""
+
+    __slots__ = ("f", "off", "data")
+
+    def __init__(self, f):
+        self.f = f
+        self.off = 0
+        self.data = b""
+
+    def in_buf(self, pos: int, n: int) -> bool:
+        return pos >= self.off and pos + n <= self.off + len(self.data)
+
+    def read_at(self, pos: int, n: int) -> bytes:
+        if pos < 0 or n <= 0:
+            return b""
+        if self.in_buf(pos, n):
+            rel = pos - self.off
+            return self.data[rel:rel + n]
+        self.f.seek(pos)
+        buf = self.f.read(max(n, _SCAN_BUF))
+        self.off = pos
+        self.data = buf
+        return buf[:n]
+
+
+def _open_tiff_header(br: _BufReader) -> tuple[str, bool, int] | None:
+    """Читает заголовок TIFF/BigTIFF; возвращает (byte_order, is_big, first_ifd_off) или None."""
+    hdr = br.read_at(0, 16)
+    if len(hdr) < 8 or hdr[:2] not in (b"II", b"MM"):
+        return None
+    bo = "<" if hdr[:2] == b"II" else ">"
+    magic = struct.unpack(bo + "H", hdr[2:4])[0]
+    if magic == 42:
+        return bo, False, struct.unpack(bo + "I", hdr[4:8])[0]
+    if magic == 43:
+        if len(hdr) < 16:
+            return None
+        off_sz, zero = struct.unpack(bo + "HH", hdr[4:8])
+        if off_sz != 8 or zero != 0:
+            return None
+        return bo, True, struct.unpack(bo + "Q", hdr[8:16])[0]
+    return None
+
+
+def _read_ifd_header(
+    br: _BufReader, ifd_off: int, bo: str, big: bool, want_tags: set[int]
+) -> tuple[dict, int] | None:
+    """Читает записи IFD (без массивов TileOffsets/TileByteCounts) и смещение следующего IFD."""
+    if big:
+        cnt_fmt, cnt_sz, ent_sz, next_fmt, next_sz = "Q", 8, 20, "Q", 8
+    else:
+        cnt_fmt, cnt_sz, ent_sz, next_fmt, next_sz = "H", 2, 12, "I", 4
+    raw_n = br.read_at(ifd_off, cnt_sz)
+    if len(raw_n) < cnt_sz:
+        return None
+    n = struct.unpack(bo + cnt_fmt, raw_n)[0]
+    if n > 4096:
+        return None
+    need = n * ent_sz + next_sz
+    buf = br.read_at(ifd_off + cnt_sz, need)
+    if len(buf) < need:
+        return None
+    tags: dict = {}
+    hdr_fmt = bo + ("HHQ" if big else "HHI")
+    val_delta = 12 if big else 8
+    for i in range(n):
+        off = i * ent_sz
+        tag, typ, cnt = struct.unpack_from(hdr_fmt, buf, off)
+        if tag not in want_tags:
+            continue
+        vo = off + val_delta
+        if cnt == 1 and typ == 1:
+            tags[tag] = buf[vo]
+        elif cnt == 1 and typ == 3:
+            tags[tag] = struct.unpack_from(bo + "H", buf, vo)[0]
+        elif cnt == 1 and typ == 4:
+            tags[tag] = struct.unpack_from(bo + "I", buf, vo)[0]
+        elif big and cnt == 1 and typ == 16:
+            tags[tag] = struct.unpack_from(bo + "Q", buf, vo)[0]
+        else:
+            tags[tag] = ("other", typ, cnt)
+    next_off = struct.unpack_from(bo + next_fmt, buf, n * ent_sz)[0]
+    return tags, next_off
+
+
+def _count_ovr_ifds(path: str) -> int | None:
+    """Считает уровни пирамид во внешнем .ovr (TIFF/BigTIFF), пропуская маски."""
+    try:
+        with open(path, "rb") as f:
+            br = _BufReader(f)
+            hdr = _open_tiff_header(br)
+            if hdr is None:
+                return None
+            bo, big, cur = hdr
+            count = 0
+            seen: set[int] = set()
+            while cur and cur not in seen and len(seen) < 64:
+                seen.add(cur)
+                ifd = _read_ifd_header(br, cur, bo, big, {254})
+                if ifd is None:
+                    return None
+                tags, cur = ifd
+                sub = tags.get(254, 0)
+                if not isinstance(sub, int) or (sub & 4) == 0:
+                    count += 1
+            return count
+    except (OSError, struct.error):
+        return None
+
+
+def _fast_scan_tiff(
+    path: str, opts: Opts, has_msk: bool, has_ovr: bool, has_rrd: bool
+) -> tuple[str, str, str | None] | None:
+    """Быстрый разбор заголовков TIFF/BigTIFF без GDAL. None — нужен фолбэк в _scan_file_gdal."""
+    with open(path, "rb") as f:
+        br = _BufReader(f)
+        hdr = _open_tiff_header(br)
+        if hdr is None:
+            return None
+        bo, big, first_off = hdr
+        if not first_off:
+            return None
+        ifd0_res = _read_ifd_header(br, first_off, bo, big, {254, 256, 257, 259, 277, 330})
+        if ifd0_res is None:
+            return None
+        ifd0, next_off = ifd0_res
+        if 330 in ifd0:  # SubIFDs — редкий случай, передаём в GDAL
+            return None
+        w, h = ifd0.get(256), ifd0.get(257)
+        if not (isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0):
+            return None
+        comp_code = ifd0.get(259, 1)
+        if not isinstance(comp_code, int) or comp_code not in _TIFF_COMP_NAMES:
+            return None
+        samples = ifd0.get(277, 1)
+        if not isinstance(samples, int):
+            return None
+        comp = _TIFF_COMP_NAMES[comp_code]
+
+        early_skip: str | None = None
+        if samples == 0:
+            early_skip = "нет каналов"
+        elif has_msk:
+            early_skip = "внешняя маска .msk"
+        elif comp == "DEFLATE":
+            early_skip = "уже Deflate"
+        elif comp != "NONE" and not (opts.recompress_lossless and comp in RECOMPRESSIBLE):
+            early_skip = f"сжатие {comp} (пропуск)"
+
+        if early_skip is not None:
+            if has_ovr or has_rrd:
+                ovr = "внешние"
+            elif not next_off:
+                ovr = "нет"
+            else:
+                # Для уже отсеянных файлов читаем IFD1..N только из текущего RAM-буфера (0 лишних seek на HDD/NAS)
+                int_ovrs = 0
+                seen = {first_off}
+                cur = next_off
+                in_ram = True
+                cnt_sz = 8 if big else 2
+                ent_sz = 20 if big else 12
+                next_sz = 8 if big else 4
+                while cur and cur not in seen and len(seen) < 128:
+                    if not br.in_buf(cur, cnt_sz):
+                        in_ram = False
+                        break
+                    raw_n = br.read_at(cur, cnt_sz)
+                    n_ent = struct.unpack(bo + ("Q" if big else "H"), raw_n)[0]
+                    if n_ent > 4096 or not br.in_buf(cur + cnt_sz, n_ent * ent_sz + next_sz):
+                        in_ram = False
+                        break
+                    seen.add(cur)
+                    ifd = _read_ifd_header(br, cur, bo, big, {254})
+                    if ifd is None:
+                        in_ram = False
+                        break
+                    tags, cur = ifd
+                    sub = tags.get(254, 0)
+                    if isinstance(sub, int) and (sub & 4) == 0 and (sub & 1):
+                        int_ovrs += 1
+                if not in_ram:
+                    ovr = "внутр."
+                elif int_ovrs:
+                    ovr = f"внутр. ({int_ovrs})"
                 else:
-                    item.ovr = "нет"
-                if src.count == 0:
-                    item.skip_reason = "нет каналов"
-                elif _try_utf8(lambda: src.subdatasets, []):
-                    item.skip_reason = "многостраничный TIFF (subdatasets)"
-                elif any(f.lower().endswith(".msk") for f in src.files):
-                    item.skip_reason = "внешняя маска .msk"
-                elif item.comp == "DEFLATE":
-                    item.skip_reason = "уже Deflate"
-                elif item.comp != "NONE" and not (opts.recompress_lossless and item.comp in RECOMPRESSIBLE):
-                    item.skip_reason = f"сжатие {item.comp} (пропуск)"
+                    ovr = "нет"
+            return comp, ovr, early_skip
+
+        if has_rrd:
+            return None
+
+        int_ovrs = 0
+        seen = {first_off}
+        cur = next_off
+        while cur and cur not in seen and len(seen) < 128:
+            seen.add(cur)
+            ifd = _read_ifd_header(br, cur, bo, big, {254})
+            if ifd is None:
+                return None
+            tags, cur = ifd
+            sub = tags.get(254, 0)
+            if not isinstance(sub, int):
+                sub = 0
+            if sub & 4:  # внутренняя маска (FILETYPE_MASK / с пирамидой)
+                continue
+            if sub & 1:  # пирамида (FILETYPE_REDUCEDIMAGE)
+                int_ovrs += 1
+            elif (sub & 5) == 0:
+                ovr = f"внутр. ({int_ovrs})" if int_ovrs else "нет"
+                return comp, ovr, "многостраничный TIFF (subdatasets)"
+
+        if has_ovr:
+            n_ext = _count_ovr_ifds(path + ".ovr")
+            if n_ext is None:
+                return None
+            ovr = f"внешние ({n_ext})"
+        elif int_ovrs:
+            ovr = f"внутр. ({int_ovrs})"
+        else:
+            ovr = "нет"
+        return comp, ovr, None
+
+
+def _scan_file_gdal(item: Item, opts: Opts, has_msk: bool, has_ovr: bool, has_rrd: bool) -> None:
+    """Полное открытие через GDAL (резервный путь для нестандартных TIFF и не-TIFF)."""
+    env_kw = {} if (has_ovr or has_rrd or has_msk) else {"GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR"}
+    with rasterio.Env(**env_kw):
+        with _open(item.path) as src:
+            if src.driver != "GTiff":
+                item.skip_reason = f"не GTiff ({src.driver})"
+                return
+            ims = _try_utf8(lambda: src.tags(ns="IMAGE_STRUCTURE"), {})
+            item.comp = (ims.get("COMPRESSION") or "NONE").upper()
+            ovs = src.overviews(1) if src.count else []
+            files_lc = [f.lower() for f in src.files]
+            ext = has_ovr or has_rrd or any(f.endswith((".ovr", ".rrd")) for f in files_lc)
+            if ext:
+                item.ovr = f"внешние ({len(ovs)})"
+            elif ovs:
+                item.ovr = f"внутр. ({len(ovs)})"
+            else:
+                item.ovr = "нет"
+            if src.count == 0:
+                item.skip_reason = "нет каналов"
+            elif _try_utf8(lambda: src.subdatasets, []):
+                item.skip_reason = "многостраничный TIFF (subdatasets)"
+            elif has_msk or any(f.endswith(".msk") for f in files_lc):
+                item.skip_reason = "внешняя маска .msk"
+            elif item.comp == "DEFLATE":
+                item.skip_reason = "уже Deflate"
+            elif item.comp != "NONE" and not (opts.recompress_lossless and item.comp in RECOMPRESSIBLE):
+                item.skip_reason = f"сжатие {item.comp} (пропуск)"
+
+
+def _can_use_cached_scan(
+    cached: dict,
+    live_size: int,
+    live_mtime_ns: int,
+    saved_recomp: bool,
+    cur_recomp: bool,
+    siblings: set[str],
+    base_lc: str,
+) -> bool:
+    """Проверяет, актуален ли сохранённый результат сканирования из deflator_config.json."""
+    comp = cached.get("comp")
+    if not comp or comp == "?":
+        return False
+    if cached.get("size") != live_size:
+        return False
+    mtime_ns = cached.get("mtime_ns", 0)
+    if not mtime_ns or mtime_ns != live_mtime_ns:
+        return False
+    if comp in RECOMPRESSIBLE and saved_recomp != cur_recomp:
+        return False
+    has_msk = (base_lc + ".msk") in siblings
+    skip = cached.get("skip")
+    if has_msk != (skip == "внешняя маска .msk"):
+        return False
+    has_ext = (base_lc + ".ovr") in siblings or (base_lc + ".rrd") in siblings
+    if has_ext != str(cached.get("ovr", "")).startswith("внешние"):
+        return False
+    return True
+
+
+def scan_file(
+    item: Item,
+    opts: Opts,
+    siblings: set[str] | None = None,
+    size: int | None = None,
+    mtime_ns: int | None = None,
+) -> None:
+    """Заполняет item.size / item.mtime_ns / item.comp / item.ovr / item.skip_reason."""
+    try:
+        if size is None or mtime_ns is None:
+            st = os.stat(item.path)
+            size = st.st_size
+            mtime_ns = st.st_mtime_ns
+        item.size = size
+        item.mtime_ns = mtime_ns
+        if siblings is not None:
+            base_lc = os.path.basename(item.path).lower()
+            has_msk = (base_lc + ".msk") in siblings
+            has_ovr = (base_lc + ".ovr") in siblings
+            has_rrd = (base_lc + ".rrd") in siblings
+        else:
+            has_msk = os.path.exists(item.path + ".msk")
+            has_ovr = os.path.exists(item.path + ".ovr")
+            has_rrd = os.path.exists(item.path + ".rrd")
+        fast = _fast_scan_tiff(item.path, opts, has_msk, has_ovr, has_rrd)
+        if fast is not None:
+            item.comp, item.ovr, item.skip_reason = fast
+            return
+        _scan_file_gdal(item, opts, has_msk, has_ovr, has_rrd)
     except UnicodeDecodeError:
         item.skip_reason = UTF8_MSG
     except Exception as e:  # noqa: BLE001
@@ -798,6 +1141,10 @@ def process_file(item: Item, opts: Opts, cancel: threading.Event) -> dict:
                     os.replace(tmp_aux, src_path + ".aux.xml")
                 else:
                     _remove(tmp_aux)
+            try:
+                res["new_mtime_ns"] = os.stat(src_path).st_mtime_ns
+            except OSError:
+                pass
         res.update(status="ok", msg=f"{time.time() - t0:.1f} с")
         return res
     except Cancelled:
@@ -1089,7 +1436,11 @@ class App:
         self.wait_text = ""                                     # «Ожидание окна …» вместо счётчика прогресса
         self.cur_win: tuple[int, int] | None = None             # активное окно расписания текущего прогона
         self.cur_mode = "replace"
-        self.scan_pool = ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 2)))
+        self._scan_gen = 0
+        self._scan_jobs = 0
+        self.scan_cancel = threading.Event()
+        self._scan_total = 0
+        self._scan_done = 0
 
         fam = set(tkfont.families())
         cond = "Bahnschrift SemiBold" if "Bahnschrift SemiBold" in fam else "Segoe UI Semibold"
@@ -1121,15 +1472,14 @@ class App:
         self.v_to = tk.IntVar(value=7)
         self.v_outdir = tk.StringVar()
         self.recursive = tk.BooleanVar(value=True)
-        saved_files = self.load_config()
+        saved_files, saved_recomp = self.load_config()
 
         self.apply_ttk()
         self.build()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self.pump)
         if saved_files:
-            self.add_items(saved_files)
-            self.write(f"Восстановлен список из прошлого запуска: файлов {len(saved_files)}")
+            self._start_restore(saved_files, saved_recomp)
 
     # ---- тема
     def apply_ttk(self):
@@ -1353,7 +1703,7 @@ class App:
 • Авто: тест диска: замеряет скорость чтения добавленных файлов и записи в папку результатов, затем сам подставляет «Параллельно». Медленный диск (HDD, сеть) — меньше потоков, быстрый SSD — больше, пока не упрётся в число ядер CPU. Если файлов мало и они крупные (>200 МБ), также подставляет «Потоков / файл» — сжатие внутри файла параллелится.
 
 # Автоматика
-• Настройки и список файлов сохраняются в deflator_config.json рядом с программой и восстанавливаются при запуске; уже сжатые файлы при повторном сканировании отметятся «уже Deflate».
+• Настройки и список файлов с кэшем анализа (размер, дата, сжатие, пирамиды) сохраняются в deflator_config.json рядом с программой и восстанавливаются без повторного чтения неизменившихся TIFF. Быстрое сканирование читает только заголовки TIFF/BigTIFF и оптимизировано под HDD и сетевые диски.
 • Файлы, занятые другими программами (ошибка «файл занят...»), повторяются один раз через минуту после основного прогона — за это время их обычно отпускают.
 • Параллельность автоматически снижается, если свободной памяти мало.
 • По концу прогона и периода активности кнопка окна мигает на панели задач, а итоги показывает баннер.
@@ -1495,15 +1845,26 @@ class App:
         return os.path.join(base, "deflator_config.json")
 
     def save_config(self) -> None:
+        files_out = []
+        for it in self.items:
+            if it.scanned and it.mtime_ns:
+                disk_sz = it.new_size if (it.state == "done" and it.comp == "DEFLATE" and it.new_size) else it.size
+                files_out.append({
+                    "path": it.path, "rel": it.rel,
+                    "size": disk_sz, "mtime_ns": it.mtime_ns,
+                    "comp": it.comp, "ovr": it.ovr, "skip": it.skip_reason,
+                })
+            else:
+                files_out.append({"path": it.path, "rel": it.rel})
         data = {
-            "version": 1,
+            "version": 2,
             "workers": self.v_workers.get(), "threads": self.v_threads.get(), "zlevel": self.v_zlevel.get(),
             "pred": self.v_pred.get(), "verify": self.v_verify.get(), "recomp": self.v_recomp.get(),
             "notsmaller": self.v_notsmaller.get(), "mtime": self.v_mtime.get(), "mode": self.v_mode.get(),
             "backup": self.v_backup.get(), "sched": self.v_sched.get(), "from": self.v_from.get(),
             "to": self.v_to.get(), "outdir": self.v_outdir.get(), "recursive": self.recursive.get(),
             "theme": self.theme_name,
-            "files": [{"path": it.path, "rel": it.rel} for it in self.items],
+            "files": files_out,
         }
         try:
             with open(self._config_path(), "w", encoding="utf-8") as f:
@@ -1511,13 +1872,13 @@ class App:
         except OSError:
             pass
 
-    def load_config(self) -> list[tuple[str, str]]:
-        """Применяет сохранённые настройки к переменным; возвращает сохранённый список файлов."""
+    def load_config(self) -> tuple[list[dict], bool]:
+        """Применяет сохранённые настройки; возвращает (список записей файлов, saved_recomp) без обхода диска."""
         try:
             with open(self._config_path(), encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, ValueError):
-            return []
+            return [], False
         setters = {
             "workers": self.v_workers, "threads": self.v_threads, "zlevel": self.v_zlevel,
             "pred": self.v_pred, "verify": self.v_verify, "recomp": self.v_recomp,
@@ -1534,12 +1895,9 @@ class App:
         if data.get("theme") in THEMES:
             self.theme_name = data["theme"]
             self.T = THEMES[self.theme_name]
-        files = []
-        for d in data.get("files", []):
-            p, rel = d.get("path", ""), d.get("rel", "")
-            if p and os.path.exists(p):
-                files.append((p, rel or os.path.basename(p)))
-        return files
+        raw_files = data.get("files", [])
+        files = [d for d in raw_files if isinstance(d, dict) and d.get("path")] if isinstance(raw_files, list) else []
+        return files, bool(data.get("recomp", False))
 
     # ---- сводка
     def refresh(self):
@@ -1582,6 +1940,11 @@ class App:
                 if el >= 8 and frac >= 0.02 and frac < 1:
                     text += f" · осталось ≈ {fmt_dur(el * (1 - frac) / frac)}"
                 self.lbl_cnt.config(text=text)
+        elif self._scan_jobs:
+            if self._scan_total:
+                self.lbl_cnt.config(text=f"СКАНИРОВАНИЕ: {self._scan_done} / {self._scan_total}…")
+            else:
+                self.lbl_cnt.config(text="ПОИСК ФАЙЛОВ…")
         else:
             ready = sum(1 for i in self.items if i.scanned and not i.skip_reason and i.state in ("queue", "error"))
             self.lbl_cnt.config(text=f"К СЖАТИЮ: {ready}")
@@ -1652,59 +2015,402 @@ class App:
         self.write(text, "ok")
         self.journal(f"BENCH {text}")
 
-    # ---- список файлов
+    # ---- фоновое сканирование и список файлов
+    def _cancel_scans(self):
+        self.scan_cancel.set()
+        self._scan_gen += 1
+        self.scan_cancel = threading.Event()
+        self._scan_jobs = 0
+        self.scanning = 0
+        self._scan_total = 0
+        self._scan_done = 0
+
+    def _spawn_scan(self, fn, *args):
+        gen = self._scan_gen
+        cancel = self.scan_cancel
+        self._scan_jobs += 1
+        self.refresh()
+
+        def runner():
+            try:
+                fn(gen, cancel, *args)
+            except Exception as e:  # noqa: BLE001
+                self.q.put(("scan_log", gen, f"Ошибка сканирования: {e}", "err"))
+            finally:
+                self.q.put(("scan_job_done", gen))
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _start_restore(self, saved_files: list[dict], saved_recomp: bool):
+        opts = self.get_opts()
+        self._spawn_scan(self._restore_worker, saved_files, saved_recomp, opts)
+
+    def _restore_worker(self, gen, cancel, saved_files: list[dict], saved_recomp: bool, opts: Opts):
+        t0 = time.perf_counter()
+        by_dir: dict[str, list[dict]] = {}
+        seen_keys: set[str] = set()
+        for entry in saved_files:
+            if not isinstance(entry, dict):
+                continue
+            raw_p = entry.get("path", "")
+            if not raw_p:
+                continue
+            ap = os.path.abspath(raw_p)
+            key = os.path.normcase(ap)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            rec = dict(entry)
+            rec["path"] = ap
+            rec["rel"] = entry.get("rel") or os.path.basename(ap)
+            by_dir.setdefault(os.path.dirname(ap), []).append(rec)
+
+        cached_batch: list[Item] = []
+        to_scan: list[tuple[Item, set[str], int, int]] = []
+        total_valid = 0
+        for dpath in sorted(by_dir, key=str.lower):
+            if cancel.is_set():
+                return
+            siblings, stats = _scan_dir_info(dpath)
+            for rec in by_dir[dpath]:
+                ap = rec["path"]
+                base_lc = os.path.basename(ap).lower()
+                st = stats.get(base_lc)
+                if st is None:
+                    try:
+                        os_st = os.stat(ap)
+                        st = (os_st.st_size, os_st.st_mtime_ns)
+                    except OSError:
+                        continue
+                live_size, live_mtime_ns = st
+                total_valid += 1
+                if _can_use_cached_scan(rec, live_size, live_mtime_ns, saved_recomp, opts.recompress_lossless, siblings, base_lc):
+                    skip = rec.get("skip")
+                    it = Item(
+                        path=ap, rel=rec["rel"], size=live_size, mtime_ns=live_mtime_ns,
+                        comp=str(rec.get("comp", "?")), ovr=str(rec.get("ovr", "?")),
+                        skip_reason=skip, scanned=True, state="skip" if skip else "queue",
+                    )
+                    cached_batch.append(it)
+                    if len(cached_batch) >= 256:
+                        self.q.put(("add_items_batch", gen, cached_batch))
+                        cached_batch = []
+                else:
+                    it = Item(path=ap, rel=rec["rel"])
+                    to_scan.append((it, siblings, live_size, live_mtime_ns))
+
+        from_cache = total_valid - len(to_scan)
+        if cached_batch:
+            self.q.put(("add_items_batch", gen, cached_batch))
+        self.q.put(("scan_progress", gen, from_cache, total_valid))
+
+        if to_scan and not cancel.is_set():
+            workers = _scan_workers_for([x[0].path for x in to_scan])
+            done = from_cache
+            batch: list[Item] = []
+            last_flush = time.monotonic()
+
+            def job(args):
+                it, sib, sz, mt = args
+                if cancel.is_set():
+                    return None
+                scan_file(it, opts, siblings=sib, size=sz, mtime_ns=mt)
+                it.state = "skip" if it.skip_reason else "queue"
+                return it
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                pending = set()
+                it_args = iter(to_scan)
+                exhausted = False
+                while pending or (not exhausted and not cancel.is_set()):
+                    while not exhausted and not cancel.is_set() and len(pending) < workers * 4:
+                        try:
+                            pending.add(pool.submit(job, next(it_args)))
+                        except StopIteration:
+                            exhausted = True
+                            break
+                    if not pending:
+                        break
+                    done_futs, pending = cf_wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        res = fut.result()
+                        if res is not None:
+                            batch.append(res)
+                            done += 1
+                    now = time.monotonic()
+                    if batch and (len(batch) >= 64 or now - last_flush >= 0.15):
+                        self.q.put(("add_items_batch", gen, batch))
+                        self.q.put(("scan_progress", gen, done, total_valid))
+                        batch = []
+                        last_flush = now
+            if batch and not cancel.is_set():
+                self.q.put(("add_items_batch", gen, batch))
+                self.q.put(("scan_progress", gen, done, total_valid))
+
+        if not cancel.is_set() and total_valid:
+            self.q.put((
+                "scan_log", gen,
+                f"Восстановлен список: файлов {total_valid} (из кэша {from_cache}, проверено {len(to_scan)}) за {time.perf_counter() - t0:.1f} с",
+                "",
+            ))
+
     def add_folder(self):
         d = filedialog.askdirectory(title="Папка с GeoTIFF")
         if not d:
             return
-        found = []
-        for root, _dirs, files in os.walk(d):
-            for f in files:
-                if f.lower().endswith((".tif", ".tiff")) and not f.endswith(TMP_SUFFIX):
-                    p = os.path.join(root, f)
-                    found.append((p, os.path.relpath(p, d)))
-            if not self.recursive.get():
-                break
-        self.add_items(found)
+        opts = self.get_opts()
+        recursive = self.recursive.get()
+        known_snap = set(self.known)
+        self._spawn_scan(self._folder_worker, d, recursive, known_snap, opts)
+
+    def _folder_worker(self, gen, cancel, root_dir: str, recursive: bool, known_snap: set[str], opts: Opts):
+        t0 = time.perf_counter()
+        workers = _scan_workers_for([root_dir])
+        stack = [root_dir]
+        total = 0
+        done = 0
+        batch: list[Item] = []
+        last_flush = time.monotonic()
+        pending = set()
+
+        def job(path, rel, sib, sz, mt):
+            if cancel.is_set():
+                return None
+            it = Item(path=path, rel=rel)
+            scan_file(it, opts, siblings=sib, size=sz, mtime_ns=mt)
+            it.state = "skip" if it.skip_reason else "queue"
+            return it
+
+        def drain(wait_all=False):
+            nonlocal done, batch, last_flush, pending
+            while pending:
+                timeout = None if wait_all else 0.05
+                done_futs, pending = cf_wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+                if not done_futs:
+                    break
+                for fut in done_futs:
+                    res = fut.result()
+                    if res is not None:
+                        batch.append(res)
+                        done += 1
+                now = time.monotonic()
+                if batch and (len(batch) >= 64 or now - last_flush >= 0.15):
+                    self.q.put(("add_items_batch", gen, batch))
+                    self.q.put(("scan_progress", gen, done, total))
+                    batch = []
+                    last_flush = now
+                if not wait_all and len(pending) < workers * 4:
+                    break
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while stack and not cancel.is_set():
+                cur = stack.pop()
+                subdirs: list[str] = []
+                siblings: set[str] = set()
+                tifs: list[tuple[str, str, int, int]] = []
+                try:
+                    with os.scandir(cur) as it:
+                        for e in it:
+                            name = e.name
+                            name_lc = name.lower()
+                            try:
+                                if recursive and e.is_dir(follow_symlinks=False):
+                                    subdirs.append(e.path)
+                                elif name_lc.endswith(_SIDECAR_EXTS):
+                                    siblings.add(name_lc)
+                                elif name_lc.endswith((".tif", ".tiff")) and not name.endswith(TMP_SUFFIX):
+                                    if e.is_file(follow_symlinks=False):
+                                        st = e.stat(follow_symlinks=False)
+                                        tifs.append((name_lc, e.path, st.st_size, st.st_mtime_ns))
+                            except OSError:
+                                pass
+                except OSError:
+                    continue
+                if subdirs:
+                    subdirs.sort(key=lambda s: os.path.basename(s).lower(), reverse=True)
+                    stack.extend(subdirs)
+                if not tifs:
+                    continue
+                tifs.sort(key=lambda x: x[0])
+                for _name_lc, full_p, sz, mt in tifs:
+                    if cancel.is_set():
+                        break
+                    ap = os.path.abspath(full_p)
+                    key = os.path.normcase(ap)
+                    if key in known_snap:
+                        continue
+                    known_snap.add(key)
+                    total += 1
+                    pending.add(pool.submit(job, ap, os.path.relpath(ap, root_dir), siblings, sz, mt))
+                    if len(pending) >= workers * 4:
+                        drain(False)
+                if time.monotonic() - last_flush >= 0.25:
+                    self.q.put(("scan_progress", gen, done, total))
+            drain(True)
+
+        if batch and not cancel.is_set():
+            self.q.put(("add_items_batch", gen, batch))
+            self.q.put(("scan_progress", gen, done, total))
+        if not cancel.is_set():
+            self.q.put(("scan_log", gen, f"Добавлено файлов: {done} ({time.perf_counter() - t0:.1f} с)", ""))
 
     def add_files(self):
         fs = filedialog.askopenfilenames(title="GeoTIFF", filetypes=[("GeoTIFF", "*.tif *.tiff"), ("Все", "*.*")])
-        self.add_items([(p, os.path.basename(p)) for p in fs])
+        if fs:
+            self.add_items([(p, os.path.basename(p)) for p in fs])
 
     def add_items(self, pairs):
         opts = self.get_opts()
-        added = 0
+        known_snap = set(self.known)
+        fresh: list[tuple[str, str]] = []
         for path, rel in pairs:
-            key = os.path.normcase(os.path.abspath(path))
-            if key in self.known:
+            ap = os.path.abspath(path)
+            key = os.path.normcase(ap)
+            if key in known_snap:
                 continue
-            self.known.add(key)
-            it = Item(path=os.path.abspath(path), rel=rel)
-            self.items.append(it)
-            self.scanning += 1
-            self.scan_pool.submit(self._scan_job, it, opts)
-            added += 1
-        self.write(f"Добавлено файлов: {added}")
-        self.refresh()
+            known_snap.add(key)
+            fresh.append((ap, rel))
+        if not fresh:
+            return
+        self._spawn_scan(self._items_worker, fresh, opts)
 
-    def _scan_job(self, it, opts):
-        scan_file(it, opts)
-        self.q.put(("scanned", it))
+    def _items_worker(self, gen, cancel, fresh: list[tuple[str, str]], opts: Opts):
+        t0 = time.perf_counter()
+        by_dir: dict[str, list[tuple[str, str]]] = {}
+        for ap, rel in fresh:
+            by_dir.setdefault(os.path.dirname(ap), []).append((ap, rel))
+
+        tasks: list[tuple[str, str, set[str], int | None, int | None]] = []
+        for dpath in sorted(by_dir, key=str.lower):
+            if cancel.is_set():
+                return
+            siblings, stats = _scan_dir_info(dpath)
+            for ap, rel in by_dir[dpath]:
+                st = stats.get(os.path.basename(ap).lower())
+                if st is not None:
+                    tasks.append((ap, rel, siblings, st[0], st[1]))
+                else:
+                    tasks.append((ap, rel, siblings, None, None))
+
+        total = len(tasks)
+        self.q.put(("scan_progress", gen, 0, total))
+        workers = _scan_workers_for([x[0] for x in tasks])
+        done = 0
+        batch: list[Item] = []
+        last_flush = time.monotonic()
+
+        def job(args):
+            ap, rel, sib, sz, mt = args
+            if cancel.is_set():
+                return None
+            it = Item(path=ap, rel=rel)
+            scan_file(it, opts, siblings=sib, size=sz, mtime_ns=mt)
+            it.state = "skip" if it.skip_reason else "queue"
+            return it
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = set()
+            it_args = iter(tasks)
+            exhausted = False
+            while pending or (not exhausted and not cancel.is_set()):
+                while not exhausted and not cancel.is_set() and len(pending) < workers * 4:
+                    try:
+                        pending.add(pool.submit(job, next(it_args)))
+                    except StopIteration:
+                        exhausted = True
+                        break
+                if not pending:
+                    break
+                done_futs, pending = cf_wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    res = fut.result()
+                    if res is not None:
+                        batch.append(res)
+                        done += 1
+                now = time.monotonic()
+                if batch and (len(batch) >= 64 or now - last_flush >= 0.15):
+                    self.q.put(("add_items_batch", gen, batch))
+                    self.q.put(("scan_progress", gen, done, total))
+                    batch = []
+                    last_flush = now
+        if batch and not cancel.is_set():
+            self.q.put(("add_items_batch", gen, batch))
+            self.q.put(("scan_progress", gen, done, total))
+        if not cancel.is_set():
+            self.q.put(("scan_log", gen, f"Добавлено файлов: {done} ({time.perf_counter() - t0:.1f} с)", ""))
 
     def rescan(self):
-        if self.running:
+        if self.running or self._scan_jobs:
+            return
+        targets = [
+            it for it in self.items
+            if it.state != "done" and (not it.scanned or it.comp in RECOMPRESSIBLE or it.comp == "?")
+        ]
+        if not targets:
             return
         opts = self.get_opts()
-        for it in self.items:
-            if it.state == "done":
-                continue
+        for it in targets:
             it.scanned, it.skip_reason, it.state = False, None, "scan"
-            self.scanning += 1
-            self.scan_pool.submit(self._scan_job, it, opts)
-        self.refresh()
+        self._spawn_scan(self._rescan_worker, targets, opts)
+
+    def _rescan_worker(self, gen, cancel, targets: list[Item], opts: Opts):
+        by_dir: dict[str, list[Item]] = {}
+        for it in targets:
+            by_dir.setdefault(os.path.dirname(it.path), []).append(it)
+        tasks: list[tuple[Item, set[str], int | None, int | None]] = []
+        for dpath in sorted(by_dir, key=str.lower):
+            if cancel.is_set():
+                return
+            siblings, stats = _scan_dir_info(dpath)
+            for it in by_dir[dpath]:
+                st = stats.get(os.path.basename(it.path).lower())
+                tasks.append((it, siblings, st[0], st[1]) if st is not None else (it, siblings, None, None))
+        total = len(tasks)
+        self.q.put(("scan_progress", gen, 0, total))
+        workers = _scan_workers_for([x[0].path for x in tasks])
+        done = 0
+        batch: list[tuple] = []
+        last_flush = time.monotonic()
+
+        def job(args):
+            it, sib, sz, mt = args
+            if cancel.is_set():
+                return None
+            tmp = Item(path=it.path, rel=it.rel)
+            scan_file(tmp, opts, siblings=sib, size=sz, mtime_ns=mt)
+            return (it, tmp.size, tmp.mtime_ns, tmp.comp, tmp.ovr, tmp.skip_reason, tmp.scanned)
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pending = set()
+            it_args = iter(tasks)
+            exhausted = False
+            while pending or (not exhausted and not cancel.is_set()):
+                while not exhausted and not cancel.is_set() and len(pending) < workers * 4:
+                    try:
+                        pending.add(pool.submit(job, next(it_args)))
+                    except StopIteration:
+                        exhausted = True
+                        break
+                if not pending:
+                    break
+                done_futs, pending = cf_wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    res = fut.result()
+                    if res is not None:
+                        batch.append(res)
+                        done += 1
+                now = time.monotonic()
+                if batch and (len(batch) >= 64 or now - last_flush >= 0.15):
+                    self.q.put(("rescan_batch", gen, batch))
+                    self.q.put(("scan_progress", gen, done, total))
+                    batch = []
+                    last_flush = now
+        if batch and not cancel.is_set():
+            self.q.put(("rescan_batch", gen, batch))
+            self.q.put(("scan_progress", gen, done, total))
 
     def remove_selected(self):
-        if self.running:
+        if self.running or self._scan_jobs:
             return
         keep = []
         for it in self.items:
@@ -1717,7 +2423,7 @@ class App:
 
     def remove_done(self):
         """Убрать из списка уже сжатые файлы (сжатые сейчас и те, что уже были с Deflate)."""
-        if self.running:
+        if self.running or self._scan_jobs:
             return
         keep = []
         for it in self.items:
@@ -1734,13 +2440,14 @@ class App:
     def clear(self):
         if self.running:
             return
+        self._cancel_scans()
         self.items.clear()
         self.known.clear()
         self.stats.update(done_bytes=0, total_bytes=0, n_done=0, total=0)
         self.refresh()
 
     def sort_by(self, key):
-        if self.running:
+        if self.running or self._scan_jobs:
             return
         self.sort_rev = (not self.sort_rev) if self.sort_key == key else False
         self.sort_key = key
@@ -1758,7 +2465,7 @@ class App:
     def start(self):
         if self.running:
             return
-        if self.scanning:
+        if self._scan_jobs or self.scanning:
             messagebox.showinfo("Deflator", "Подождите, идёт сканирование файлов.")
             return
         opts = self.get_opts()
@@ -1884,7 +2591,7 @@ class App:
                 msg = self.q.get_nowait()
                 kind = msg[0]
                 if kind == "scanned":
-                    self.scanning -= 1
+                    self.scanning = max(0, self.scanning - 1)
                     it = msg[1]
                     if it.state != "done":
                         if it.skip_reason:
@@ -1892,6 +2599,44 @@ class App:
                         else:
                             it.state, it.msg = "queue", ""
                     dirty = True
+                elif kind == "add_items_batch":
+                    if msg[1] == self._scan_gen:
+                        for it in msg[2]:
+                            key = os.path.normcase(os.path.abspath(it.path))
+                            if key in self.known:
+                                continue
+                            self.known.add(key)
+                            self.items.append(it)
+                        dirty = True
+                elif kind == "rescan_batch":
+                    if msg[1] == self._scan_gen:
+                        for it, size, mtime_ns, comp, ovr, skip_reason, scanned in msg[2]:
+                            if it.state != "done":
+                                it.size = size
+                                it.mtime_ns = mtime_ns
+                                it.comp = comp
+                                it.ovr = ovr
+                                it.skip_reason = skip_reason
+                                it.scanned = scanned
+                                if skip_reason:
+                                    it.state = "skip"
+                                else:
+                                    it.state, it.msg = "queue", ""
+                        dirty = True
+                elif kind == "scan_progress":
+                    if msg[1] == self._scan_gen:
+                        self._scan_done, self._scan_total = msg[2], msg[3]
+                        dirty = True
+                elif kind == "scan_log":
+                    if msg[1] == self._scan_gen:
+                        self.write(msg[2], msg[3] or None)
+                elif kind == "scan_job_done":
+                    if msg[1] == self._scan_gen:
+                        self._scan_jobs = max(0, self._scan_jobs - 1)
+                        if not self._scan_jobs:
+                            self._scan_total = 0
+                            self._scan_done = 0
+                        dirty = True
                 elif kind == "work":
                     msg[1].state = "work"
                     dirty = True
@@ -1930,6 +2675,8 @@ class App:
             self.table.redraw()
             if not dirty:
                 self._progress_ui()
+        elif self._scan_jobs and not dirty:
+            self._progress_ui()
         if dirty:
             self.refresh()
         self.root.after(100, self.pump)
@@ -1953,6 +2700,7 @@ class App:
             if r.get("mode", getattr(self, "cur_mode", "replace")) == "replace":
                 it.comp = "DEFLATE"
                 it.skip_reason = "уже Deflate"
+                it.mtime_ns = r.get("new_mtime_ns", it.mtime_ns)
             gain = round(100 * (1 - r["new"] / r["old"])) if r["old"] else 0
             self.write(f"{name}: {fmtr(r['old'])} → {fmtr(r['new'])} (−{gain}%)", "ok")
             self.journal(f"OK   {it.path}  {fmtr(r['old'])} → {fmtr(r['new'])}  (−{gain}%)")
@@ -2029,6 +2777,7 @@ class App:
 
     def on_close(self):
         self.save_config()
+        self._cancel_scans()
         if self.running:
             self.close_after = True
             self.stop()

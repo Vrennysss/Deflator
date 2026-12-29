@@ -397,3 +397,112 @@ def test_verify_cp1251_crs_and_tags(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError):
         D.verify(str(t1), str(t3), D.Opts(verify_pixels=False), threading.Event(), False)
 
+
+def _gdal_scanned(path, opts=None):
+    st = os.stat(path)
+    it = D.Item(path=str(path), rel=os.path.basename(str(path)), size=st.st_size, mtime_ns=st.st_mtime_ns)
+    has_msk = os.path.exists(str(path) + ".msk")
+    has_ovr = os.path.exists(str(path) + ".ovr")
+    has_rrd = os.path.exists(str(path) + ".rrd")
+    D._scan_file_gdal(it, opts or D.Opts(), has_msk, has_ovr, has_rrd)
+    it.scanned = True
+    return it
+
+
+def test_fast_scan_matches_gdal_bigtiff_and_overviews(tmp_path):
+    cases = [
+        ("none_plain.tif", dict(compress=None, overviews=()), False, False),
+        ("none_ovr.tif", dict(compress=None, overviews=(2, 4)), False, False),
+        ("deflate_ovr.tif", dict(compress="DEFLATE", overviews=(2, 4)), False, False),
+        ("lzw_plain.tif", dict(compress="LZW", overviews=()), False, False),
+        ("packbits.tif", dict(compress="PACKBITS", overviews=()), False, False),
+        ("big_none.tif", dict(compress=None, overviews=(2, 4)), True, False),
+        ("big_deflate.tif", dict(compress="DEFLATE", overviews=(2,)), True, False),
+        ("int_mask.tif", dict(compress=None, overviews=(2,)), False, True),
+    ]
+    for name, kw, bigtiff, internal_mask in cases:
+        p = tmp_path / name
+        data = np.zeros((1, 256, 256), dtype="uint8")
+        open_kw = dict(
+            driver="GTiff", width=256, height=256, count=1, dtype="uint8",
+            crs="EPSG:32637", transform=from_origin(5e5, 6e6, 10, 10),
+            tiled=True, blockxsize=128, blockysize=128,
+        )
+        if kw["compress"]:
+            open_kw["compress"] = kw["compress"]
+        if bigtiff:
+            open_kw["BIGTIFF"] = "YES"
+        env_kw = {"GDAL_TIFF_INTERNAL_MASK": "YES"} if internal_mask else {}
+        with rasterio.Env(**env_kw):
+            with rasterio.open(p, "w", **open_kw) as dst:
+                dst.write(data)
+                if internal_mask:
+                    mask = np.full((256, 256), 255, dtype="uint8")
+                    mask[:32, :32] = 0
+                    dst.write_mask(mask)
+                if kw["overviews"]:
+                    dst.build_overviews(list(kw["overviews"]))
+
+        for recomp in (False, True):
+            opts = D.Opts(recompress_lossless=recomp)
+            fast = scanned(p, opts=opts)
+            slow = _gdal_scanned(p, opts=opts)
+            assert (fast.comp, fast.ovr, fast.skip_reason) == (slow.comp, slow.ovr, slow.skip_reason), (name, recomp)
+
+
+def test_fast_scan_external_ovr_and_msk(tmp_path):
+    p = tmp_path / "ext_ovr.tif"
+    make_tif(p)
+    ovr = tmp_path / "ext_ovr.tif.ovr"
+    with rasterio.open(ovr, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8") as ds:
+        ds.write(np.zeros((1, 128, 128), dtype="uint8"))
+    with rasterio.open(ovr, "r+") as ds:
+        ds.build_overviews([2])
+    sibs = {"ext_ovr.tif.ovr"}
+    it1 = D.Item(path=str(p), rel="ext_ovr.tif")
+    D.scan_file(it1, D.Opts(), siblings=sibs)
+    assert it1.ovr == "внешние (2)" and it1.skip_reason is None
+    it2 = scanned(p)
+    assert it2.ovr == "внешние (2)" and it2.skip_reason is None
+
+    p_msk = tmp_path / "with_msk.tif"
+    make_tif(p_msk)
+    (tmp_path / "with_msk.tif.msk").write_bytes(b"mask")
+    it3 = D.Item(path=str(p_msk), rel="with_msk.tif")
+    D.scan_file(it3, D.Opts(), siblings={"with_msk.tif.msk"})
+    assert it3.skip_reason == "внешняя маска .msk"
+    assert scanned(p_msk).skip_reason == "внешняя маска .msk"
+
+
+def test_fast_scan_multipage_tiff(tmp_path):
+    from PIL import Image
+    p = tmp_path / "multi.tif"
+    im1 = Image.fromarray(np.zeros((32, 32), dtype=np.uint8))
+    im2 = Image.fromarray(np.ones((32, 32), dtype=np.uint8))
+    im1.save(p, format="TIFF", save_all=True, append_images=[im2])
+    it = scanned(p)
+    assert it.skip_reason == "многостраничный TIFF (subdatasets)"
+
+
+def test_fast_scan_non_tiff_falls_back_to_gdal(tmp_path):
+    from PIL import Image
+    p = tmp_path / "fake.tif"
+    Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(p, format="PNG")
+    it = scanned(p)
+    assert it.skip_reason == "не GTiff (PNG)"
+
+
+def test_scan_cache_validation():
+    base = {"size": 100, "mtime_ns": 12345, "comp": "NONE", "ovr": "нет", "skip": None}
+    assert D._can_use_cached_scan(base, 100, 12345, False, False, set(), "a.tif")
+    assert not D._can_use_cached_scan(base, 101, 12345, False, False, set(), "a.tif")
+    assert not D._can_use_cached_scan(base, 100, 99999, False, False, set(), "a.tif")
+    assert not D._can_use_cached_scan(base, 100, 12345, False, False, {"a.tif.msk"}, "a.tif")
+    assert not D._can_use_cached_scan(base, 100, 12345, False, False, {"a.tif.ovr"}, "a.tif")
+    lzw = {"size": 100, "mtime_ns": 12345, "comp": "LZW", "ovr": "нет", "skip": "сжатие LZW (пропуск)"}
+    assert D._can_use_cached_scan(lzw, 100, 12345, False, False, set(), "a.tif")
+    assert not D._can_use_cached_scan(lzw, 100, 12345, False, True, set(), "a.tif")
+    msk = {"size": 100, "mtime_ns": 12345, "comp": "NONE", "ovr": "нет", "skip": "внешняя маска .msk"}
+    assert D._can_use_cached_scan(msk, 100, 12345, False, False, {"a.tif.msk"}, "a.tif")
+    assert not D._can_use_cached_scan(msk, 100, 12345, False, False, set(), "a.tif")
+
