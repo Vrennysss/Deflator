@@ -506,3 +506,24 @@ def test_scan_cache_validation():
     assert D._can_use_cached_scan(msk, 100, 12345, False, False, {"a.tif.msk"}, "a.tif")
     assert not D._can_use_cached_scan(msk, 100, 12345, False, False, set(), "a.tif")
 
+
+def test_partition_table_rows():
+    items = [
+        D.Item(path="a.tif", rel="a.tif", state="done"),
+        D.Item(path="b.tif", rel="b.tif", state="work"),
+        D.Item(path="c.tif", rel="c.tif", state="queue"),
+        D.Item(path="d.tif", rel="d.tif", state="work"),
+        D.Item(path="e.tif", rel="e.tif", state="skip"),
+    ]
+    pinned, body = D.partition_table_rows(items, False)
+    assert pinned == []
+    assert [i for i, _ in body] == [0, 1, 2, 3, 4]
+
+    pinned, body = D.partition_table_rows(items, True)
+    assert [(i, it.rel) for i, it in pinned] == [(1, "b.tif"), (3, "d.tif")]
+    assert [(i, it.rel) for i, it in body] == [(0, "a.tif"), (2, "c.tif"), (4, "e.tif")]
+
+    no_work = [D.Item(path="x.tif", rel="x.tif", state="queue"), D.Item(path="y.tif", rel="y.tif", state="done")]
+    pinned, body = D.partition_table_rows(no_work, True)
+    assert pinned == []
+    assert [i for i, _ in body] == [0, 1]

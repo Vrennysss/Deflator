@@ -1190,6 +1190,17 @@ def fmtr(n: float) -> str:
     return fmt_size(n).replace(".", ",")
 
 
+def partition_table_rows(items: list[Item], pin_work: bool) -> tuple[list[tuple[int, Item]], list[tuple[int, Item]]]:
+    """Делит строки на закреплённые (state == 'work') и остальные с сохранением исходных индексов."""
+    if not pin_work:
+        return [], list(enumerate(items))
+    pinned: list[tuple[int, Item]] = []
+    body: list[tuple[int, Item]] = []
+    for i, it in enumerate(items):
+        (pinned if it.state == "work" else body).append((i, it))
+    return pinned, body
+
+
 class FileTable(tk.Frame):
     """Таблица на Canvas: выровненные столбцы, полоса «остаток от исходного», рисуются только видимые строки."""
     ROW_H = 31
@@ -1208,21 +1219,41 @@ class FileTable(tk.Frame):
         self.ROW_H, self.HEAD_H = sc(31), sc(28)
         self.anchor = 0
         self._pending = False
+        self._pin_visible = False
+        self._pin_h = 0
+        self._pin_region = None
+        self._pinned_rows: list[tuple[int, Item]] = []
+        self._body_rows: list[tuple[int, Item]] | None = None
+        self._pin_vis_rows = 0
         self.head = tk.Canvas(self, height=self.HEAD_H, bg=T["pan"], highlightthickness=0)
+        self.pinned = tk.Canvas(self, height=0, bg=T["work"], highlightthickness=0, yscrollincrement=self.ROW_H)
+        self.pin_pad = tk.Frame(self, bg=T["work"], width=sc(14))
+        self.pin_sep = tk.Frame(self, height=sc(2), bg=T["brass"])
         self.body = tk.Canvas(self, bg=T["bg"], highlightthickness=0, takefocus=True, yscrollincrement=self.ROW_H)
         self.sb = ttk.Scrollbar(self, orient="vertical", style="D.Vertical.TScrollbar", command=self.body.yview)
         self.body.configure(yscrollcommand=self._on_yscroll)
         self.head.grid(row=0, column=0, sticky="ew")
         tk.Frame(self, bg=T["pan"], width=sc(14), height=self.HEAD_H).grid(row=0, column=1)
-        self.body.grid(row=1, column=0, sticky="nsew")
-        self.sb.grid(row=1, column=1, sticky="ns")
-        self.grid_rowconfigure(1, weight=1)
+        self.pinned.grid(row=1, column=0, sticky="ew")
+        self.pin_pad.grid(row=1, column=1, sticky="ns")
+        self.pin_sep.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.pinned.grid_remove()
+        self.pin_pad.grid_remove()
+        self.pin_sep.grid_remove()
+        self.body.grid(row=3, column=0, sticky="nsew")
+        self.sb.grid(row=3, column=1, sticky="ns")
+        self.grid_rowconfigure(3, weight=1)
         self.grid_columnconfigure(0, weight=1)
         self.body.bind("<Configure>", lambda e: self.redraw())
         self.body.bind("<Button-1>", self._click)
         self.body.bind("<Double-Button-1>", self._dbl)
         self.body.bind("<Delete>", lambda e: app.remove_selected())
         self.body.bind("<Control-a>", self._select_all)
+        self.pinned.bind("<Button-1>", self._click_pinned)
+        self.pinned.bind("<Double-Button-1>", self._dbl_pinned)
+        self.pinned.bind("<MouseWheel>", self._wheel_pinned)
+        self.pinned.bind("<Delete>", lambda e: app.remove_selected())
+        self.pinned.bind("<Control-a>", self._select_all)
         for w in (self.body, self.head):
             w.bind("<MouseWheel>", self._wheel)
         self.head.bind("<Button-1>", self._head_click)
@@ -1267,11 +1298,12 @@ class FileTable(tk.Frame):
         if W < 50:
             return
         xs = self.col_bounds(W)
-        n = len(items)
-        region = (0, 0, W, max(n * self.ROW_H, H))
-        if region != getattr(self, "_region", None):  # повторная установка заново дёргает scrollbar -> бесконечный цикл
-            self._region = region
-            self.body.configure(scrollregion=region)
+        if bool(self.app.v_pin_work.get()):
+            pinned_rows, body_rows = partition_table_rows(items, True)
+        else:
+            pinned_rows, body_rows = [], None
+        self._pinned_rows = pinned_rows
+        self._body_rows = body_rows
         # шапка
         h = self.head
         h.delete("all")
@@ -1288,20 +1320,71 @@ class FileTable(tk.Frame):
                 h.create_text(x0 + sc(16 if key == "idx" else 12), self.HEAD_H / 2, text=txt, anchor="w",
                               font=F["cap"], fill=T["mut"])
         h.create_line(0, self.HEAD_H - 1, W, self.HEAD_H - 1, fill=T["line"])
+        # закреплённые строки в работе
+        p = self.pinned
+        if pinned_rows:
+            avail_h = max(self.ROW_H * 3, self.winfo_height() - self.HEAD_H)
+            max_vis = max(1, min(8, (avail_h * 2 // 5) // self.ROW_H))
+            vis_rows = min(len(pinned_rows), max_vis)
+            pin_h = vis_rows * self.ROW_H
+            self._pin_vis_rows = vis_rows
+            if not self._pin_visible:
+                p.grid()
+                self.pin_pad.grid()
+                self.pin_sep.grid()
+                self._pin_visible = True
+            if pin_h != self._pin_h:
+                p.configure(height=pin_h)
+                self._pin_h = pin_h
+            pin_region = (0, 0, W, len(pinned_rows) * self.ROW_H)
+            if pin_region != self._pin_region:
+                self._pin_region = pin_region
+                p.configure(scrollregion=pin_region)
+            if len(pinned_rows) <= vis_rows:
+                p.yview_moveto(0.0)
+            p.delete("all")
+            ptop = p.canvasy(0)
+            pfirst = max(0, int(ptop // self.ROW_H))
+            plast = min(len(pinned_rows), int((ptop + pin_h) // self.ROW_H) + 2)
+            for slot_i in range(pfirst, plast):
+                orig_idx, it = pinned_rows[slot_i]
+                self._draw_row(p, slot_i, orig_idx, it, xs, W)
+            for x0, _ in xs[1:]:
+                p.create_line(x0, ptop, x0, ptop + pin_h, fill=T["line2"])
+        else:
+            if self._pin_visible:
+                p.delete("all")
+                p.grid_remove()
+                self.pin_pad.grid_remove()
+                self.pin_sep.grid_remove()
+                self._pin_visible = False
+                self._pin_h = 0
+                self._pin_vis_rows = 0
+                self._pin_region = None
+                p.yview_moveto(0.0)
         # тело
+        n = len(items) if body_rows is None else len(body_rows)
+        region = (0, 0, W, max(n * self.ROW_H, H))
+        if region != getattr(self, "_region", None):  # повторная установка заново дёргает scrollbar -> бесконечный цикл
+            self._region = region
+            self.body.configure(scrollregion=region)
         b = self.body
         b.delete("all")
         top = b.canvasy(0)
         first = max(0, int(top // self.ROW_H))
         last = min(n, int((top + H) // self.ROW_H) + 2)
         for i in range(first, last):
-            self._draw_row(i, items[i], xs, W)
+            if body_rows is None:
+                orig_idx, it = i, items[i]
+            else:
+                orig_idx, it = body_rows[i]
+            self._draw_row(b, i, orig_idx, it, xs, W)
         for x0, _ in xs[1:]:
             b.create_line(x0, top, x0, top + H, fill=T["line2"])
 
-    def _draw_row(self, i, it, xs, W):
-        T, F, b = self.T, self.F, self.body
-        y0 = i * self.ROW_H
+    def _draw_row(self, b, slot_i, orig_idx, it, xs, W):
+        T, F = self.T, self.F
+        y0 = slot_i * self.ROW_H
         ym = y0 + self.ROW_H / 2
         st = it.state
         bg = T["sel"] if it.sel else (T["work"] if st == "work" else T["bg"])
@@ -1318,7 +1401,7 @@ class FileTable(tk.Frame):
             else:
                 b.create_text(x0 + sc(16 if col == 0 else 12), ym, text=s, anchor="w", font=font, fill=fill)
 
-        text(0, f"{i + 1:02d}", F["mono"], T["mut"])
+        text(0, f"{orig_idx + 1:02d}", F["mono"], T["mut"])
         text(1, os.path.basename(it.path), F["name"], T["ink"])
         text(2, it.comp if it.comp != "?" else "", F["monos"], T["mut"])
         text(3, it.ovr if it.ovr != "?" else "", F["monos"], T["mut"])
@@ -1356,13 +1439,17 @@ class FileTable(tk.Frame):
         text(8, label or "", F["monos"], color)
 
     # ---- мышь и клавиатура
-    def _row_at(self, y):
-        i = int(self.body.canvasy(y) // self.ROW_H)
-        return i if 0 <= i < len(self.app.items) else None
+    def _orig_at_body(self, y):
+        slot = int(self.body.canvasy(y) // self.ROW_H)
+        if self._body_rows is None:
+            return slot if 0 <= slot < len(self.app.items) else None
+        return self._body_rows[slot][0] if 0 <= slot < len(self._body_rows) else None
 
-    def _click(self, e):
-        self.body.focus_set()
-        i = self._row_at(e.y)
+    def _orig_at_pinned(self, y):
+        slot = int(self.pinned.canvasy(y) // self.ROW_H)
+        return self._pinned_rows[slot][0] if 0 <= slot < len(self._pinned_rows) else None
+
+    def _select_orig(self, i, e):
         items = self.app.items
         ctrl, shift = bool(e.state & 0x4), bool(e.state & 0x1)
         if i is None:
@@ -1385,6 +1472,20 @@ class FileTable(tk.Frame):
             self.anchor = i
         self.redraw()
 
+    def _show_item_info(self, i):
+        if i is not None:
+            it = self.app.items[i]
+            text = it.msg or it.skip_reason or it.state
+            messagebox.showinfo(os.path.basename(it.path), f"{it.path}\n\n{text}")
+
+    def _click(self, e):
+        self.body.focus_set()
+        self._select_orig(self._orig_at_body(e.y), e)
+
+    def _click_pinned(self, e):
+        self.body.focus_set()
+        self._select_orig(self._orig_at_pinned(e.y), e)
+
     def _select_all(self, _e=None):
         for it in self.app.items:
             it.sel = True
@@ -1392,15 +1493,21 @@ class FileTable(tk.Frame):
         return "break"
 
     def _dbl(self, e):
-        i = self._row_at(e.y)
-        if i is not None:
-            it = self.app.items[i]
-            text = it.msg or it.skip_reason or it.state
-            messagebox.showinfo(os.path.basename(it.path), f"{it.path}\n\n{text}")
+        self._show_item_info(self._orig_at_body(e.y))
+
+    def _dbl_pinned(self, e):
+        self._show_item_info(self._orig_at_pinned(e.y))
 
     def _wheel(self, e):
         self.body.yview_scroll(-1 if e.delta > 0 else 1, "units")
         self.redraw()
+
+    def _wheel_pinned(self, e):
+        if len(self._pinned_rows) > self._pin_vis_rows:
+            self.pinned.yview_scroll(-1 if e.delta > 0 else 1, "units")
+            self.redraw()
+        else:
+            self._wheel(e)
 
     def _head_click(self, e):
         for (x0, x1), (key, *_r) in zip(self.col_bounds(self.body.winfo_width()), self.COLS):
@@ -1472,6 +1579,7 @@ class App:
         self.v_to = tk.IntVar(value=7)
         self.v_outdir = tk.StringVar()
         self.recursive = tk.BooleanVar(value=True)
+        self.v_pin_work = tk.BooleanVar(value=False)
         saved_files, saved_recomp = self.load_config()
 
         self.apply_ttk()
@@ -1580,7 +1688,8 @@ class App:
         btn(bar, "◐ Тема", self.toggle_theme).pack(side="right")
         btn(bar, "? Справка", self.show_help).pack(side="right", padx=8)
         btn(bar, "Журнал", self.open_journal).pack(side="right")
-        check(bar, "Включая подпапки", self.recursive).pack(side="right", padx=18)
+        check(bar, "Включая подпапки", self.recursive).pack(side="right", padx=(10, 14))
+        check(bar, "Закрепить в работе", self.v_pin_work, self._pin_changed).pack(side="right", padx=(0, 4))
         hline(m)
 
         # таблица
@@ -1718,7 +1827,7 @@ class App:
 • Если Deflate не уменьшил файл, он не заменяется.
 
 # Подсказки
-Клик по заголовку столбца сортирует список. Ctrl+A выбирает все строки, Delete убирает выбранные. Двойной клик по строке показывает подробности или текст ошибки.
+Клик по заголовку столбца сортирует список. Ctrl+A выбирает все строки, Delete убирает выбранные. Двойной клик по строке показывает подробности или текст ошибки. Галочка «Закрепить в работе» выносит текущие файлы в обработке в закреплённые строки под шапкой таблицы.
 """
 
     def show_help(self):
@@ -1792,6 +1901,9 @@ class App:
             sel = rb["value"] == self.v_mode.get()
             rb.configure(bg=self.T["ink"] if sel else self.T["pan"], fg=self.T["prim_fg"] if sel else self.T["ink"])
 
+    def _pin_changed(self):
+        self.table.redraw()
+
     def _set_running_ui(self):
         self.btn_start.configure(state="disabled" if self.running else "normal")
         self.btn_stop.configure(state="normal" if self.running else "disabled")
@@ -1863,6 +1975,7 @@ class App:
             "notsmaller": self.v_notsmaller.get(), "mtime": self.v_mtime.get(), "mode": self.v_mode.get(),
             "backup": self.v_backup.get(), "sched": self.v_sched.get(), "from": self.v_from.get(),
             "to": self.v_to.get(), "outdir": self.v_outdir.get(), "recursive": self.recursive.get(),
+            "pin_work": self.v_pin_work.get(),
             "theme": self.theme_name,
             "files": files_out,
         }
@@ -1885,6 +1998,7 @@ class App:
             "notsmaller": self.v_notsmaller, "mtime": self.v_mtime, "mode": self.v_mode,
             "backup": self.v_backup, "sched": self.v_sched, "from": self.v_from,
             "to": self.v_to, "outdir": self.v_outdir, "recursive": self.recursive,
+            "pin_work": self.v_pin_work,
         }
         for key, var in setters.items():
             if key in data:
