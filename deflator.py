@@ -802,7 +802,145 @@ def _read_numeric_geokeys(path: str) -> dict[int, int | tuple[float, ...]]:
         return {}
 
 
+_GDAL_LIB_LOCK = threading.Lock()
+_GDAL_LIB_INIT = False
+_GDAL_LIB = None
+
+
+def _find_gdal_dll() -> str | None:
+    import ctypes
+    import glob
+    import sys
+
+    dirs: list[str] = []
+    if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            dirs += [meipass, os.path.join(meipass, "rasterio.libs"), os.path.join(meipass, "rasterio")]
+    rdir = os.path.dirname(rasterio.__file__)
+    dirs += [
+        os.path.join(os.path.dirname(rdir), "rasterio.libs"),
+        rdir,
+        os.path.join(rdir, ".libs"),
+        os.path.join(rdir, ".dylibs"),
+    ]
+    if os.name == "nt":
+        patterns = ("*gdal*.dll",)
+    elif sys.platform == "darwin":
+        patterns = ("libgdal*.dylib",)
+    else:
+        patterns = ("libgdal*.so*",)
+    seen: set[str] = set()
+    for d in dirs:
+        if not d or d in seen or not os.path.isdir(d):
+            continue
+        seen.add(d)
+        for pat in patterns:
+            for cand in sorted(glob.glob(os.path.join(d, pat))):
+                if os.path.isfile(cand):
+                    return cand
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.K32EnumProcessModules.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+            k32.K32EnumProcessModules.restype = ctypes.c_int
+            k32.K32GetModuleFileNameExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+            k32.K32GetModuleFileNameExW.restype = ctypes.c_uint32
+            hproc = k32.GetCurrentProcess()
+            mods = (ctypes.c_void_p * 1024)()
+            needed = ctypes.c_uint32(0)
+            if k32.K32EnumProcessModules(hproc, mods, ctypes.sizeof(mods), ctypes.byref(needed)):
+                nmods = min(len(mods), needed.value // ctypes.sizeof(ctypes.c_void_p))
+                buf = ctypes.create_unicode_buffer(1024)
+                for i in range(nmods):
+                    hm = mods[i]
+                    if not hm:
+                        continue
+                    if k32.K32GetModuleFileNameExW(hproc, hm, buf, len(buf)):
+                        name = buf.value
+                        base = os.path.basename(name).lower()
+                        if "gdal" in base and base.endswith(".dll") and os.path.isfile(name):
+                            return name
+        except (OSError, AttributeError, ValueError):
+            pass
+    return None
+
+
+def _get_gdal_lib():
+    global _GDAL_LIB_INIT, _GDAL_LIB
+    if _GDAL_LIB_INIT:
+        return _GDAL_LIB
+    with _GDAL_LIB_LOCK:
+        if _GDAL_LIB_INIT:
+            return _GDAL_LIB
+        try:
+            import ctypes
+
+            dll = _find_gdal_dll()
+            if dll:
+                lib = ctypes.CDLL(dll)
+                lib.GDALAllRegister.argtypes = []
+                lib.GDALAllRegister.restype = None
+                lib.GDALOpen.argtypes = [ctypes.c_char_p, ctypes.c_int]
+                lib.GDALOpen.restype = ctypes.c_void_p
+                lib.GDALClose.argtypes = [ctypes.c_void_p]
+                lib.GDALClose.restype = None
+                lib.GDALGetSpatialRef.argtypes = [ctypes.c_void_p]
+                lib.GDALGetSpatialRef.restype = ctypes.c_void_p
+                lib.OSRIsSame.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                lib.OSRIsSame.restype = ctypes.c_int
+                lib.GDALAllRegister()
+                _GDAL_LIB = lib
+        except (OSError, AttributeError, ValueError):
+            _GDAL_LIB = None
+        _GDAL_LIB_INIT = True
+        return _GDAL_LIB
+
+
+def _compare_crs_gdal(src_path: str, dst_path: str) -> bool | None:
+    """Сравнивает CRS двух файлов напрямую через GDAL OSRIsSame (устойчиво к CP1251 в GeoAsciiParamsTag)."""
+    lib = _get_gdal_lib()
+    if lib is None:
+        return None
+    enc = (lambda p: p.encode("utf-8")) if os.name == "nt" else os.fsencode
+    h1 = h2 = None
+    try:
+        with rasterio.Env():
+            h1 = lib.GDALOpen(enc(src_path), 0)
+            h2 = lib.GDALOpen(enc(dst_path), 0)
+            if not h1 or not h2:
+                return None
+            s1 = lib.GDALGetSpatialRef(h1)
+            s2 = lib.GDALGetSpatialRef(h2)
+            if not s1 or not s2:
+                return (not s1) and (not s2)
+            return bool(lib.OSRIsSame(s1, s2))
+    except (OSError, UnicodeEncodeError, ValueError):
+        return None
+    finally:
+        if h1:
+            lib.GDALClose(h1)
+        if h2:
+            lib.GDALClose(h2)
+
+
+def _normalize_geokeys(gk: dict) -> dict:
+    """Нормализует канонические эквиваленты GeoKeys, которые GDAL переписывает при CreateCopy."""
+    out = dict(gk)
+    if out.get(2051) == 8901:  # Greenwich -> PrimeMeridianLong = 0.0
+        out.pop(2051, None)
+        out.setdefault(2061, (0.0,))
+    if out.get(2052) == 9001:  # дефолтный GeogLinearUnits = Meter
+        out.pop(2052, None)
+    if out.get(4096) == 32767 and 4098 not in out:  # пустая заглушка вертикальной СК без VerticalDatum
+        out.pop(4096, None)
+        out.pop(4099, None)
+    return out
+
+
 def _same_geokeys(a: dict, b: dict) -> bool:
+    a, b = _normalize_geokeys(a), _normalize_geokeys(b)
     if set(a) != set(b):
         return False
     for k, va in a.items():
@@ -834,10 +972,14 @@ def _compare_meta(s, d, check_overviews: bool) -> list[str]:
     s_bad_crs = getattr(s, "_crs_undecodable", False)
     d_bad_crs = getattr(d, "_crs_undecodable", False)
     if s_bad_crs or d_bad_crs:
-        if s_bad_crs != d_bad_crs:
-            diffs.append("CRS: нечитаемый UTF-8 только в одном из файлов")
-        elif not _same_geokeys(_read_numeric_geokeys(s.name), _read_numeric_geokeys(d.name)):
-            diffs.append("CRS (GeoKeys): параметры не совпадают")
+        gdal_same = _compare_crs_gdal(s.name, d.name)
+        if gdal_same is False:
+            diffs.append("CRS: параметры не совпадают")
+        elif gdal_same is None:
+            if s_bad_crs != d_bad_crs:
+                diffs.append("CRS: нечитаемый UTF-8 только в одном из файлов")
+            elif not _same_geokeys(_read_numeric_geokeys(s.name), _read_numeric_geokeys(d.name)):
+                diffs.append("CRS (GeoKeys): параметры не совпадают")
     else:
         chk("CRS", s_crs, d_crs)
 
@@ -2920,9 +3062,10 @@ def selftest(out_path: str) -> int:
         with rasterio.open(p) as src:
             ok = (src.tags(ns="IMAGE_STRUCTURE").get("COMPRESSION") == "DEFLATE" and src.crs.to_epsg() == 32637
                   and src.overviews(1) == [2, 4] and np.array_equal(src.read(1), data))
-        lines += [f"version={__version__}", f"gdal={rasterio.__gdal_version__}", f"result={res['status']} {res.get('msg', '')}",
-                  f"roundtrip_ok={ok}"]
-        rc = 0 if res["status"] in ("ok", "skip") and ok else 1
+        gdal_osr_ok = _get_gdal_lib() is not None
+        lines += [f"version={__version__}", f"gdal={rasterio.__gdal_version__}", f"gdal_osr_ok={gdal_osr_ok}",
+                  f"result={res['status']} {res.get('msg', '')}", f"roundtrip_ok={ok}"]
+        rc = 0 if res["status"] in ("ok", "skip") and ok and gdal_osr_ok else 1
     except Exception:  # noqa: BLE001
         lines.append(traceback.format_exc())
         rc = 2

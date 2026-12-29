@@ -527,3 +527,91 @@ def test_partition_table_rows():
     pinned, body = D.partition_table_rows(no_work, True)
     assert pinned == []
     assert [i for i, _ in body] == [0, 1]
+
+
+def test_verify_photomod_cp1251_geokeys_normalized(tmp_path, monkeypatch):
+    from PIL import Image
+    from PIL.TiffImagePlugin import ImageFileDirectory_v2
+
+    def make_photomod_tif(path, central_meridian=87.0):
+        ascii_parts = (
+            b"PHOTOMOD GeoReference|",
+            b"Primary ref. system Generated geodetic|",
+            b"\xc3\xd1\xca-2011, \xe7\xee\xed\xe0 15 (\xc3\xce\xd1\xd2 32453-2017) "
+            b"84\xb0\xe2.\xe4.-90\xb0\xe2.\xe4. \xd1\xe5\xe2\xe5\xf0\xed\xee\xe5 \xef\xee\xeb\xf3\xf8\xe0\xf0\xe8\xe5|",
+            b"EGM2008|",
+        )
+        geo_ascii = b"".join(ascii_parts)
+        offs = []
+        cur = 0
+        for part in ascii_parts:
+            offs.append((len(part), cur))
+            cur += len(part)
+        entries = [
+            (1024, 0, 1, 1),
+            (1025, 0, 1, 1),
+            (1026, 34737, offs[0][0], offs[0][1]),
+            (2048, 0, 1, 32767),
+            (2049, 34737, offs[1][0], offs[1][1]),
+            (2050, 0, 1, 32767),
+            (2051, 0, 1, 8901),
+            (2052, 0, 1, 9001),
+            (2054, 0, 1, 9102),
+            (2056, 0, 1, 1025),
+            (2057, 34736, 1, 0),
+            (2059, 34736, 1, 1),
+            (2062, 34736, 7, 2),
+            (3072, 0, 1, 32767),
+            (3073, 34737, offs[2][0], offs[2][1]),
+            (3074, 0, 1, 32767),
+            (3075, 0, 1, 1),
+            (3076, 0, 1, 9001),
+            (3080, 34736, 1, 9),
+            (3081, 34736, 1, 10),
+            (3082, 34736, 1, 11),
+            (3083, 34736, 1, 12),
+            (3092, 34736, 1, 13),
+            (4096, 0, 1, 32767),
+            (4097, 34737, offs[3][0], offs[3][1]),
+            (4099, 0, 1, 9001),
+        ]
+        geo_dir = [1, 1, 0, len(entries)]
+        for e in entries:
+            geo_dir.extend(e)
+        geo_dbl = (
+            6378136.5, 298.2564151,
+            0.013, -0.092, -0.03, -0.00173800788, 0.0035589961, -0.00426299851, 0.0074,
+            central_meridian, 0.0, 15500000.0, 0.0, 1.0,
+        )
+        ifd = ImageFileDirectory_v2()
+        ifd[34735] = tuple(geo_dir)
+        ifd[34736] = geo_dbl
+        ifd[34737] = geo_ascii
+        ifd[33550] = (1.0, 1.0, 0.0)
+        ifd[33922] = (0.0, 0.0, 0.0, 500000.0, 6000000.0, 0.0)
+        Image.fromarray(np.zeros((64, 64), dtype="uint8")).save(path, format="TIFF", tiffinfo=ifd)
+
+    src = tmp_path / "pm.tif"
+    make_photomod_tif(src, central_meridian=87.0)
+    with pytest.raises(UnicodeDecodeError):
+        rasterio.open(src).close()
+
+    out = tmp_path / "out"
+    it = scanned(src, rel="pm.tif")
+    res = D.process_file(it, D.Opts(mode="folder", outdir=str(out)), threading.Event())
+    assert res["status"] == "ok", res
+
+    dst = out / "pm.tif"
+    assert D._compare_crs_gdal(str(src), str(dst)) is True
+
+    bad = tmp_path / "pm_bad_cm.tif"
+    make_photomod_tif(bad, central_meridian=81.0)
+    assert D._compare_crs_gdal(str(src), str(bad)) is False
+    with pytest.raises(RuntimeError):
+        D.verify(str(src), str(bad), D.Opts(verify_pixels=False), threading.Event(), False)
+
+    # Запасной путь через нормализованные числовые GeoKeys
+    monkeypatch.setattr(D, "_compare_crs_gdal", lambda a, b: None)
+    D.verify(str(src), str(dst), D.Opts(verify_pixels=False), threading.Event(), False)
+    with pytest.raises(RuntimeError):
+        D.verify(str(src), str(bad), D.Opts(verify_pixels=False), threading.Event(), False)
