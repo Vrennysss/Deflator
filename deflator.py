@@ -79,7 +79,7 @@ def _open(path, **kwargs):
         with rasterio.Env():
             return _SafeReader(path, **kwargs)
 
-__version__ = "0.1"
+__version__ = "0.2"
 TMP_SUFFIX = ".deflator.tmp"
 RECOMPRESSIBLE = {"LZW", "PACKBITS"}  # lossless-форматы, которые можно перегнать в Deflate (опция)
 INT_DTYPES = {"uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64"}
