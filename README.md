@@ -1,6 +1,6 @@
 # Deflator
 
-![Version](https://img.shields.io/badge/version-0.2-a86a1e?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.2.1-a86a1e?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square)
 ![Platform](https://img.shields.io/badge/Windows-Desktop-1d242b?style=flat-square)
 ![Engine](https://img.shields.io/badge/GeoTIFF-GDAL%20%2F%20rasterio-2d6a4f?style=flat-square)
